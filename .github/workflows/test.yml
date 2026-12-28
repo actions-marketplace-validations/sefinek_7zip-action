@@ -1,0 +1,318 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Compare 7-Zip files with the official release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/scripts/Update-SevenZip.ps1 -Verify
+
+      - name: Analyze PowerShell scripts
+        shell: pwsh
+        run: |
+          $problems = @(Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error, Warning -ExcludeRule PSAvoidUsingWriteHost, PSUseSingularNouns)
+          $problems | Format-Table ScriptName, Line, RuleName, Message -Wrap | Out-String | Write-Host
+          if ($problems.Count -gt 0) { throw "PSScriptAnalyzer found $($problems.Count) problems." }
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Create test files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path 'input/1. Folder [a]' -Force | Out-Null
+          New-Item -ItemType Directory -Path output -Force | Out-Null
+          Set-Content -LiteralPath 'input/root.txt' 'root'
+          Set-Content -LiteralPath 'input/1. Folder [a]/zażółć.txt' 'nested'
+          Set-Content -LiteralPath 'input/1. Folder [a]/skip.pdb' 'skip'
+          Set-Content -LiteralPath 'output/test.zip' 'old file'
+
+      - name: Pack ZIP
+        id: zip
+        uses: ./
+        with:
+          source: input
+          destination: output/test.zip
+          exclude: '*.pdb'
+
+      - name: Pack 7z
+        id: sevenzip
+        uses: ./
+        with:
+          source: input
+          files: |
+            root.txt
+            1. Folder [a]
+          destination: output/selected.7z
+          format: 7z
+
+      - name: Pack encrypted ZIP
+        uses: ./
+        with:
+          source: input
+          destination: output/encrypted.zip
+          password: 'Test 1%$x'
+
+      - name: Pack encrypted 7z with additional switches
+        uses: ./
+        with:
+          source: input
+          destination: output/encrypted-args.7z
+          format: 7z
+          password: 'Test 1%$x'
+          args: |
+            -mmt=2
+            -xr!*.pdb
+
+      - name: Pack with an unsupported switch
+        id: unsupported
+        continue-on-error: true
+        uses: ./
+        with:
+          source: input
+          destination: output/volumes.zip
+          args: -v1m
+
+      - name: Pack a missing file
+        id: missing
+        continue-on-error: true
+        uses: ./
+        with:
+          source: input
+          files: |
+            root.txt
+            missing.txt
+          destination: output/missing.zip
+
+      - name: Pack with a wildcard that matches nothing
+        id: empty
+        continue-on-error: true
+        uses: ./
+        with:
+          source: input
+          files: '*.missing'
+          destination: output/empty.zip
+
+      - name: Pack without a file extension
+        id: extensionless
+        uses: ./
+        with:
+          source: input
+          destination: output/extensionless
+          create-7z: false
+
+      - name: Pack to a folder path
+        id: folder
+        continue-on-error: true
+        uses: ./
+        with:
+          source: input
+          destination: output/folder/
+
+      - name: Replace GitHub CLI with a fake one
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path fake | Out-Null
+          Set-Content -LiteralPath fake/gh.ps1 '$tag = $args[[array]::IndexOf($args, "--") + 1]; $args | Set-Content "$env:GITHUB_WORKSPACE/output/gh-$tag.txt"; "https://example.com/release"; exit 0'
+          "$PWD/fake" | Add-Content -LiteralPath $env:GITHUB_PATH
+
+      - name: Create a changelog
+        shell: pwsh
+        run: |
+          Set-Content -LiteralPath output/CHANGELOG.md @'
+          # Changelog
+
+          ## [Unreleased] (29.12.2026)
+          - Unreleased
+
+          ## 📥・v1.10.0 (28.12.2026)
+          - Emoji
+
+          ## [1.1.0] - 2026-12-27
+          ### Added
+          - Zażółć
+
+          ## Version 1.0.0 from 26.12.2026, replaces 0.9.0
+          - Text
+
+          ## 1.0.0-rc.1
+          - Prerelease
+          '@
+
+      - name: Release the newest version from the changelog
+        id: newest
+        uses: ./
+        with:
+          source: input
+          destination: output/newest.zip
+          release: true
+          release-changelog: output/CHANGELOG.md
+
+      - name: Release a prerelease version
+        uses: ./
+        with:
+          source: input
+          destination: output/prerelease.zip
+          release: true
+          release-tag: v1.0.0-rc.1
+
+      - name: Release a prerelease version as a regular release
+        uses: ./
+        with:
+          source: input
+          destination: output/regular.zip
+          release: true
+          release-tag: v1.0.0-rc.2
+          release-prerelease: false
+
+      - name: Release with a banner, changelog and additional file
+        id: release
+        uses: ./
+        with:
+          source: input
+          destination: output/release.zip
+          release: true
+          release-tag: v1.1.0
+          release-title: Test release
+          release-banner: |
+            **Zażółć** the update.
+
+            Second paragraph.
+          release-banner-type: warning
+          release-changelog: output/CHANGELOG.md
+          release-files: input/root.txt
+          release-draft: true
+
+      - name: Pack with an invalid release input
+        id: invalid
+        continue-on-error: true
+        uses: ./
+        with:
+          source: input
+          destination: output/invalid.zip
+          release: 'yes'
+          release-tag: v0.0.0-test
+
+      - name: Release with an empty notes file
+        shell: pwsh
+        env:
+          INPUT_RELEASE: true
+          INPUT_TAG: v0.0.0-test
+          INPUT_NOTES_FILE: output/empty.md
+          INPUT_DRAFT: false
+        run: |
+          New-Item -ItemType File -Path output/empty.md | Out-Null
+          $message = try { ./scripts/release.ps1 } catch { "$_" }
+          if ($message -cne 'The release notes file is empty: output/empty.md') { throw "Unexpected result: $message" }
+
+      - name: Pack a folder that contains the destination
+        id: inside
+        uses: ./
+        with:
+          source: input
+          destination: input/inside.zip
+
+      - name: Check results
+        shell: pwsh
+        env:
+          ZIP_PATH: ${{ steps.zip.outputs.path }}
+          ZIP_SHA256: ${{ steps.zip.outputs.sha256 }}
+          SEVENZIP_SIZE: ${{ steps.sevenzip.outputs.size }}
+          MISSING_OUTCOME: ${{ steps.missing.outcome }}
+          EMPTY_OUTCOME: ${{ steps.empty.outcome }}
+          EXTENSIONLESS_PATH: ${{ steps.extensionless.outputs.path }}
+          FOLDER_OUTCOME: ${{ steps.folder.outcome }}
+          UNSUPPORTED_OUTCOME: ${{ steps.unsupported.outcome }}
+          PASSWORD: 'Test 1%$x'
+          RELEASE_PATH: ${{ steps.release.outputs.path }}
+          RELEASE_7Z_PATH: ${{ steps.release.outputs.path-7z }}
+          ZIP_7Z_PATH: ${{ steps.zip.outputs.path-7z }}
+          ZIP_7Z_SHA256: ${{ steps.zip.outputs.sha256-7z }}
+          INSIDE_PATH: ${{ steps.inside.outputs.path }}
+          INSIDE_7Z_PATH: ${{ steps.inside.outputs.path-7z }}
+          RELEASE_URL: ${{ steps.release.outputs.release-url }}
+          RELEASE_TAG: ${{ steps.release.outputs.release-tag }}
+          NEWEST_TAG: ${{ steps.newest.outputs.release-tag }}
+          INVALID_OUTCOME: ${{ steps.invalid.outcome }}
+        run: |
+          $archive = [IO.Compression.ZipFile]::OpenRead($env:ZIP_PATH)
+          $names = @($archive.Entries | Where-Object Name | ForEach-Object { $_.FullName.Replace('\', '/').Normalize() })
+          $archive.Dispose()
+          if (Compare-Object $names @('1. Folder [a]/zażółć.txt', 'root.txt')) { throw "Unexpected files: $($names -join ', ')" }
+          if ((Get-FileHash $env:ZIP_PATH).Hash -ne $env:ZIP_SHA256) { throw 'Wrong SHA-256 output.' }
+          if ((Get-Item output/selected.7z).Length -ne $env:SEVENZIP_SIZE) { throw 'Wrong size output.' }
+          if ($env:MISSING_OUTCOME -ne 'failure') { throw 'A missing file did not fail the step.' }
+          if ((Test-Path output/missing.zip) -or (Test-Path output/missing.7z)) { throw 'An incomplete archive was not removed.' }
+          if ($env:EMPTY_OUTCOME -ne 'failure' -or (Test-Path output/empty.zip)) { throw 'An empty archive was accepted.' }
+          if ((Split-Path $env:EXTENSIONLESS_PATH -Leaf) -cne 'extensionless' -or -not (Test-Path -LiteralPath $env:EXTENSIONLESS_PATH -PathType Leaf)) { throw 'The archive name was changed.' }
+          if (Test-Path output/extensionless.7z) { throw 'The create-7z input was ignored.' }
+          if ($env:FOLDER_OUTCOME -ne 'failure' -or (Test-Path output/folder)) { throw 'A folder path was accepted as the destination.' }
+          if ($env:UNSUPPORTED_OUTCOME -ne 'failure') { throw 'An unsupported switch was accepted.' }
+
+          if ($env:RELEASE_URL -ne 'https://example.com/release') { throw 'Wrong release URL output.' }
+          if ($env:RELEASE_TAG -ne 'v1.1.0' -or $env:NEWEST_TAG -ne 'v1.10.0') { throw "Wrong release tags: $env:RELEASE_TAG, $env:NEWEST_TAG" }
+          $expected = 'release', 'create', '--repo', $env:GITHUB_REPOSITORY, '--generate-notes', '--target', $env:GITHUB_SHA, '--draft', '--title', 'Test release', '--notes-file', (Join-Path $env:RUNNER_TEMP 'release-notes.md'), '--', 'v1.1.0', $env:RELEASE_PATH, $env:RELEASE_7Z_PATH, (Join-Path $env:GITHUB_WORKSPACE 'input' 'root.txt')
+          $actual = @(Get-Content output/gh-v1.1.0.txt)
+          if (($actual -join "`n") -cne ($expected -join "`n")) { throw "Unexpected gh arguments: $($actual -join ' ')" }
+          $prereleases = [ordered] @{ 'v1.0.0-rc.1' = $true; 'v1.0.0-rc.2' = $false; 'v1.10.0' = $false }
+          foreach ($prerelease in $prereleases.GetEnumerator()) {
+            if ((@(Get-Content "output/gh-$($prerelease.Key).txt") -ccontains '--prerelease') -ne $prerelease.Value) { throw "Wrong prerelease state of $($prerelease.Key)." }
+          }
+          if ($env:INVALID_OUTCOME -ne 'failure') { throw 'An invalid release input was accepted.' }
+
+          $notes = (Get-Content (Join-Path $env:RUNNER_TEMP 'release-notes.md') -Raw).Trim().ReplaceLineEndings("`n")
+          $rows = $expected[-3..-1] | ForEach-Object { "| ``$(Split-Path $_ -Leaf)`` | ``$((Get-FileHash -LiteralPath $_).Hash.ToLowerInvariant())`` |" }
+          if ($notes -cne ((@('> [!WARNING]', '> **Zażółć** the update.', '> ', '> Second paragraph.', '', '### Added', '- Zażółć', '', '### Checksums', '| File | SHA-256 |', '|------|---------|') + $rows) -join "`n")) { throw "Unexpected release notes: $notes" }
+          $sections = [ordered] @{ 'v1.10.0' = '- Emoji'; '1.0.0' = '- Text'; 'v1.0.0-rc.1' = '- Prerelease'; 'v0.9.0' = $null; 'v1.1' = $null }
+          foreach ($section in $sections.GetEnumerator()) {
+            $notes = try { (./scripts/Get-ChangelogSection.ps1 -Path output/CHANGELOG.md -Tag $section.Key).Notes } catch { $null }
+            if ($notes -cne $section.Value) { throw "Unexpected notes for $($section.Key): $notes" }
+          }
+
+          $sevenZip = ./scripts/Get-SevenZipPath.ps1
+          if ((Get-FileHash $env:ZIP_7Z_PATH).Hash -ne $env:ZIP_7Z_SHA256) { throw 'Wrong SHA-256 output of the 7z archive.' }
+          if ((& $sevenZip l -slt $env:ZIP_7Z_PATH | Out-String) -notmatch 'root\.txt') { throw 'The 7z archive has no files.' }
+          foreach ($path in $env:INSIDE_PATH, $env:INSIDE_7Z_PATH) {
+            if ((& $sevenZip l -ba $path | Out-String) -match 'inside\.') { throw "$path contains an archive created by the action." }
+          }
+          foreach ($path in 'output/encrypted.zip', 'output/encrypted.7z', 'output/encrypted-args.7z') {
+            & $sevenZip t -pwrong $path *> $null
+            if ($LASTEXITCODE -eq 0) { throw "$path opens with a wrong password." }
+            $list = & $sevenZip l -slt "-p$env:PASSWORD" $path | Out-String
+            & $sevenZip t -bso0 -bsp0 "-p$env:PASSWORD" $path
+            if ($LASTEXITCODE -ne 0) { throw "$path does not open with the right password." }
+            if ($list -notmatch 'AES') { throw "$path is not encrypted with AES." }
+            if ($path.EndsWith('-args.7z') -and $list -match 'skip\.pdb') { throw 'The args input was ignored.' }
+          }

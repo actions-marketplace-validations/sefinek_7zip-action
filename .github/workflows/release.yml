@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the version is new
+        shell: pwsh
+        run: |
+          $tag = "v$((./scripts/Get-ChangelogSection.ps1 -Path CHANGELOG.md).Version)"
+          if (git ls-remote origin "refs/tags/$tag") { throw "The $tag tag already exists. Add a new version at the top of CHANGELOG.md." }
+
+      - name: Pack and release
+        id: release
+        uses: ./
+        with:
+          files: |
+            action.yml
+            scripts
+            bin
+            licenses
+            LICENSE
+            README.md
+            CHANGELOG.md
+          destination: 7zip-action.zip
+          release: true
+          release-changelog: CHANGELOG.md
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+
+      - name: Move the major version tag
+        if: ${{ !contains(steps.release.outputs.release-tag, '-') }}
+        env:
+          TAG: ${{ steps.release.outputs.release-tag }}
+        run: |
+          major="${TAG%%.*}"
+          git tag -f "$major"
+          git push -f origin "refs/tags/$major"

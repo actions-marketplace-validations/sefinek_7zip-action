@@ -1,0 +1,51 @@
+name: Update 7-Zip
+
+on:
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-7zip
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download a new 7-Zip version
+        id: update
+        shell: pwsh
+        run: ./.github/scripts/Update-SevenZip.ps1
+
+      - name: Create a pull request
+        if: steps.update.outputs.version
+        env:
+          VERSION: ${{ steps.update.outputs.version }}
+          BASE: ${{ github.ref_name }}
+        run: |
+          branch="update-7zip-$VERSION"
+          if [ "$(gh pr list --head "$branch" --state all --json number --jq length)" -gt 0 ]; then
+            echo "A pull request for 7-Zip $VERSION already exists."
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$branch"
+          git commit -am "Update 7-Zip to $VERSION"
+          git push --force origin "$branch"
+          gh pr create --base "$BASE" --head "$branch" --title "Update 7-Zip to $VERSION" --body "Release notes: https://github.com/ip7z/7zip/releases/tag/$VERSION"
+          gh workflow run test.yml --ref "$branch"
